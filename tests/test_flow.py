@@ -19,6 +19,7 @@ class FlowTests(unittest.TestCase):
         self.missing_run = False
         self.bad_result = False
         self.lost_response = False
+        self.rejected_starts = 0
         self.connection_down = False
         self.run_state = 'completed'
         self.answer_mode = 'normal'
@@ -46,19 +47,18 @@ class FlowTests(unittest.TestCase):
         if path == '/v1/files':
             return httpx.Response(200, json={'path':'/uploads/test.pdf'})
         if path == '/v1/threads':
-            return httpx.Response(200, json={'thread_id':'thread-1'})
+            return httpx.Response(200, json={'thread_id':'thread-' + str(sum(r.url.path == '/v1/threads' for r in self.calls))})
         if path.endswith('/runs'):
             body = json.loads(request.content)
             self.assertEqual(body['attachments'], ['/uploads/test.pdf'])
             self.output = body['message'].split('natančno v ')[1].split('. ')[0]
+            if self.rejected_starts:
+                self.rejected_starts -= 1
+                return httpx.Response(409)
             if self.lost_response:
                 raise httpx.ReadTimeout('response lost', request=request)
-            return httpx.Response(202, json={'run_id':'run-1'})
-        if path == '/v1/runs/active':
-            if self.connection_down:
-                raise httpx.ConnectError('offline', request=request)
-            return httpx.Response(200, json={'status': self.run_state, 'thread_id':'thread-1', 'run_id':'run-1'} if self.run_state == 'running' else {'status':'idle'})
-        if path == '/v1/runs/run-1':
+            return httpx.Response(202, json={'run_id':'run-' + str(sum(r.url.path.endswith('/runs') for r in self.calls))})
+        if path.startswith('/v1/runs/run-'):
             if self.connection_down:
                 raise httpx.ReadTimeout('slow', request=request)
             if self.missing_run:
@@ -126,37 +126,59 @@ class FlowTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(status['status'],'failed')
 
-    def test_lost_start_response_recovers_active_run_without_resubmission(self):
-        self.lost_response = True
+    def test_twenty_identical_uploads_each_start_their_own_run(self):
         self.run_state = 'running'
-        self.client.post('/api/login',json={'username':'ana','password':'pw'})
-        job_id = self.client.post('/api/jobs',files={'file':('doc.pdf',b'%PDF-test')}).json()['id']
-        for _ in range(50):
-            status = self.client.get('/api/jobs/'+job_id).json()
+        self.client.post('/api/login', json={'username':'ana','password':'pw'})
+        ids = []
+        for _ in range(20):
+            response = self.client.post('/api/jobs', files={'file':('doc.pdf', b'%PDF-test')})
+            self.assertEqual(response.status_code, 202, response.text)
+            ids.append(response.json()['id'])
+        for _ in range(100):
+            statuses = [self.client.get('/api/jobs/' + job_id).json() for job_id in ids]
+            if all(job['status'] == 'running' for job in statuses):
+                break
+            time.sleep(.01)
+        self.assertEqual(len(set(ids)), 20)
+        self.assertTrue(all(job['status'] == 'running' for job in statuses), statuses)
+        uploads = [r for r in self.calls if r.method == 'POST' and r.url.path == '/v1/files']
+        threads = [r for r in self.calls if r.method == 'POST' and r.url.path == '/v1/threads']
+        runs = [r for r in self.calls if r.method == 'POST' and r.url.path.endswith('/runs')]
+        self.assertEqual(len(uploads), 20)
+        self.assertEqual(len(threads), 20)
+        self.assertEqual(len(runs), 20)
+        self.assertEqual(len({r.url.path for r in runs}), 20)
+        for job_id in ids:
+            self.assertTrue(any(job_id.encode() in r.content for r in uploads))
+            self.assertTrue(any(('/exports/anonymizer_' + job_id + '.pdf') in json.loads(r.content)['message'] for r in runs))
+        self.assertFalse(any(r.url.path == '/v1/runs/active' for r in self.calls))
+
+    def test_rejected_start_waits_then_submits_its_own_job(self):
+        self.rejected_starts = 1
+        self.run_state = 'running'
+        self.client.post('/api/login', json={'username':'ana','password':'pw'})
+        job_id = self.client.post('/api/jobs', files={'file':('doc.pdf', b'%PDF-test')}).json()['id']
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = self.client.get('/api/jobs/' + job_id).json()
             if status['status'] == 'running':
                 break
-            time.sleep(.01)
-        self.assertEqual(status['status'],'running',status)
-        self.connection_down = True
-        self.assertEqual(self.client.get('/api/jobs/'+job_id).json()['status'],'running')
-        self.connection_down = False
-        self.run_state = 'completed'
-        self.answer_mode = 'normal'
-        self.artifact_status = 200
-        self.artifact_bytes = b'%PDF-test'
-        self.assertEqual(self.client.get('/api/jobs/'+job_id).json()['status'],'completed')
-        self.assertEqual(sum(r.method=='POST' and r.url.path.endswith('/runs') for r in self.calls),1)
+            time.sleep(.02)
+        self.assertEqual(status['status'], 'running', status)
+        runs = [r for r in self.calls if r.method == 'POST' and r.url.path.endswith('/runs')]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0].url.path, runs[1].url.path)
+        self.assertEqual(runs[0].content, runs[1].content)
 
-    def test_lost_response_recovers_already_completed_transcript(self):
+    def test_lost_start_response_fails_without_blocking_next_upload(self):
         self.lost_response = True
-        self.client.post('/api/login',json={'username':'ana','password':'pw'})
-        job_id = self.client.post('/api/jobs',files={'file':('doc.pdf',b'%PDF-test')}).json()['id']
-        for _ in range(50):
-            status = self.client.get('/api/jobs/'+job_id).json()
-            if status['status'] == 'completed':
-                break
-            time.sleep(.01)
-        self.assertEqual(status['status'],'completed',status)
+        job_id, status = self.submit_and_finish()
+        self.assertEqual(status['status'], 'failed', status)
+        self.lost_response = False
+        response = self.client.post('/api/jobs', files={'file':('doc.pdf', b'%PDF-test')})
+        self.assertEqual(response.status_code, 202)
+        self.assertNotEqual(response.json()['id'], job_id)
+        self.assertFalse(any(r.url.path == '/v1/runs/active' for r in self.calls))
 
     def submit_and_finish(self):
         self.client.post('/api/login',json={'username':'ana','password':'pw'})
@@ -229,14 +251,21 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/jobs/'+job_id).json()['status'],'completed')
         self.assertEqual(sum(r.method=='POST' and r.url.path.endswith('/runs') for r in self.calls),1)
 
-    def test_old_false_failure_is_rechecked_on_restart_without_new_run(self):
-        self.answer_mode='text'
-        job_id,_=self.submit_and_finish()
-        service.update(job_id,status='failed',summary='Agent ne potrjuje izdelave anonimiziranega dokumenta.')
+    def test_restart_fails_unconfirmed_jobs_and_preserves_confirmed_runs(self):
+        self.run_state = 'running'
+        self.client.post('/api/login', json={'username':'ana','password':'pw'})
+        job_id = self.client.post('/api/jobs', files={'file':('doc.pdf', b'%PDF-test')}).json()['id']
+        for _ in range(100):
+            if self.client.get('/api/jobs/' + job_id).json()['status'] == 'running':
+                break
+            time.sleep(.01)
         service.initialize()
-        status=self.client.get('/api/jobs/'+job_id).json()
-        self.assertEqual(status['status'],'review_required',status)
-        self.assertEqual(sum(r.method=='POST' and r.url.path.endswith('/runs') for r in self.calls),1)
+        self.assertEqual(self.client.get('/api/jobs/' + job_id).json()['status'], 'running')
+        for state in ('queued', 'starting', 'submitting', 'recovering'):
+            with self.subTest(state=state):
+                service.update(job_id, status=state)
+                service.initialize()
+                self.assertEqual(self.client.get('/api/jobs/' + job_id).json()['status'], 'failed')
 
     def test_path_traversal_and_other_job_files_are_rejected(self):
         job={'id':'job-one','output_path':'/exports/anonymizer_job-one.pdf'}

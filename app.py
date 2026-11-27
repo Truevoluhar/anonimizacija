@@ -55,12 +55,8 @@ def initialize():
             id TEXT PRIMARY KEY, user_id TEXT NOT NULL, filename TEXT NOT NULL,
             status TEXT NOT NULL, created REAL NOT NULL, thread_id TEXT,
             run_id TEXT, output_path TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '');
-        UPDATE jobs SET status='recovering', summary='Preverjam stanje že poslanega opravila pri agentu.'
-            WHERE thread_id IS NOT NULL AND (status IN ('queued','starting','submitting')
-            OR (status='failed' AND summary IN ('Povezava z agentom trenutno ni na voljo. Poskusite znova.',
-            'Agent ne potrjuje izdelave anonimiziranega dokumenta.')));
-        UPDATE jobs SET status='failed', summary='Nalaganje je bilo prekinjeno pred ustvarjanjem pogovora. Dokument naložite ponovno.'
-            WHERE thread_id IS NULL AND status IN ('queued','starting');
+        UPDATE jobs SET status='failed', summary='Zagon opravila je bil prekinjen. Dokument naložite ponovno.'
+            WHERE status IN ('queued','starting','submitting','recovering');
         ''')
         conn.execute('DELETE FROM sessions WHERE expires < ?', (time.time(),))
     DB.chmod(0o600)
@@ -193,6 +189,7 @@ async def logout(request: Request):
 
 async def start_job(request, user, job_id, filename, content):
     try:
+        LOGGER.info('job_starting job=%s', job_id)
         update(job_id, status='starting')
         upload = (await upstream(request, 'POST', WORKSPACE, '/v1/files', user['guid'],
                   files={'file': (filename, content, 'application/pdf')},
@@ -208,22 +205,28 @@ async def start_job(request, user, job_id, filename, content):
             'vrni status failed in prazen output_path. Sicer vrni review_required, dejansko output_path '
             'in kratko slovensko navodilo za človeški pregled. Ne izpisuj zaznanih osebnih podatkov.'
         )
-        update(job_id, status='submitting')
-        run = (await upstream(request, 'POST', AGENT, '/v1/threads/' + thread['thread_id'] + '/runs', user['guid'],
-               json={'message': prompt, 'attachments': [upload['path']], 'response_schema': SCHEMA})).json()
+        while True:
+            update(job_id, status='submitting', summary='')
+            try:
+                run = (await upstream(request, 'POST', AGENT, '/v1/threads/' + thread['thread_id'] + '/runs', user['guid'],
+                       json={'message': prompt, 'attachments': [upload['path']], 'response_schema': SCHEMA})).json()
+                break
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                # The agent rejects concurrent runs per account. Retry this job's own
+                # submission only after an explicit rejection; never reuse another run.
+                update(job_id, status='queued', summary='Čakam na prost termin pri agentu.')
+                LOGGER.info('job_waiting_for_agent job=%s', job_id)
+                await asyncio.sleep(2.5)
         update(job_id, status='running', run_id=run['run_id'])
+        LOGGER.info('job_running job=%s run=%s', job_id, run['run_id'])
     except HTTPException as exc:
-        job = owned_job(job_id, user)
-        if job['thread_id'] and exc.status_code in {409, 502, 503, 504}:
-            update(job_id, status='recovering', summary='Potrditev agenta ni prispela. Preverjam stanje opravila.')
-        else:
-            update(job_id, status='failed', summary=str(exc.detail))
+        LOGGER.warning('job_start_failed job=%s status=%s', job_id, exc.status_code)
+        update(job_id, status='failed', summary=str(exc.detail))
     except Exception:
-        job = owned_job(job_id, user)
-        if job['thread_id']:
-            update(job_id, status='recovering', summary='Preverjam, ali je agent že sprejel opravilo.')
-        else:
-            update(job_id, status='failed', summary='Opravila ni bilo mogoče začeti. Dokument naložite ponovno.')
+        LOGGER.exception('job_start_failed job=%s', job_id)
+        update(job_id, status='failed', summary='Opravila ni bilo mogoče začeti. Dokument naložite ponovno.')
 
 
 @app.post('/api/jobs', status_code=202)
@@ -239,12 +242,10 @@ async def create_job(request: Request, file: UploadFile = File(...)):
     if not content.startswith(b'%PDF-'):
         raise HTTPException(415, 'Datoteka ni veljaven dokument PDF.')
     with db() as conn:
-        active = conn.execute("SELECT id FROM jobs WHERE user_id=? AND status IN ('queued','starting','submitting','recovering','running')", (user['user_id'],)).fetchone()
-        if active:
-            raise HTTPException(409, 'Za ta račun že poteka anonimizacija.')
         job_id = str(uuid.uuid4())
         conn.execute('INSERT INTO jobs(id,user_id,filename,status,created,output_path) VALUES(?,?,?,?,?,?)',
                      (job_id, user['user_id'], filename, 'queued', time.time(), '/exports/anonymizer_' + job_id + '.pdf'))
+    LOGGER.info('job_created job=%s', job_id)
     task = asyncio.create_task(start_job(request, user, job_id, filename, content))
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
@@ -369,17 +370,8 @@ async def synchronize_result(request, user, job, completed=False):
 async def job_status(job_id: str, request: Request):
     user = session(request)
     job = owned_job(job_id, user)
-    phase = ''
+    phase = job['summary'] if job['status'] == 'queued' else ''
     try:
-        if job['status'] == 'recovering':
-            phase = 'Potrditev ni prispela. Preverjam že poslano opravilo; ne začenjam novega.'
-            # The dedicated thread identifies this job even when POST /runs lost its response.
-            active = (await upstream(request, 'GET', AGENT, '/v1/runs/active', user['guid'])).json()
-            if active.get('thread_id') == job['thread_id'] and active.get('run_id'):
-                update(job_id, status='running', run_id=active['run_id'], summary='')
-                job = owned_job(job_id, user)
-            else:
-                await synchronize_result(request, user, job)
         if job['status'] == 'running':
             state = (await upstream(request, 'GET', AGENT, '/v1/runs/' + job['run_id'], user['guid'])).json()
             phase = state.get('phase', '')
